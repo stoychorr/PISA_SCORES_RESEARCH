@@ -1,0 +1,507 @@
+---
+title: "PISA 2025 - AI use and student performance"
+subtitle: "Country means, ESCS and AI gradients, and a cross-country random-effects model"
+author: "Stoycho Rusinov"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo       = TRUE,
+  warning    = FALSE,
+  message    = FALSE,
+  cache      = TRUE,
+  cache.lazy = FALSE  
+  # the PISA file is too large for knitr's lazy cache,
+  # so cache eagerly and avoid the long-vector error
+)
+```
+
+# What this document does
+
+This notebook reproduces the Bulgaria analysis from the original script in a
+compact form and then extends it in three steps.
+
+1. It builds one small gradient function that works for any predictor, so the
+   ESCS gradient and the AI gradient share the same code.
+2. It computes the AI gradient (the slope of PISA score on how often a student
+   uses AI chatbots to help learning) for a vector of countries and all four
+   domains.
+3. It merges that country vector with macroeconomic covariates from the World
+   Bank and fits a random-effects model of the AI gradient on those covariates.
+
+All estimates use the 10 plausible values and the 80 Fay (0.5) replicate
+weights, combined with Rubin's rules, exactly as in the original script.
+
+The AI item used throughout is `ST438Q04DA` (frequency of using AI chatbots to
+help with learning), coded 1 = never to 5 = daily. Change `AI_ITEM` in one
+place below to use a different item.
+
+```{r config}
+AI_ITEM   <- "ST438Q04DA"
+
+# Countries for the cross-country part. Edit this vector freely.
+# These are ISO3 codes, the same codes PISA stores in CNT.
+COUNTRIES <- c("BGR", "DEU", "FRA", "ITA", "ESP", "POL",
+               "ROU", "GRC", "HUN", "CZE", "SVK", "HRV",
+               "AUT", "PRT", "NLD", "BEL", "IRL", "FIN",
+               "SWE", "DNK", "EST", "LVA", "LTU", "SVN")
+
+DOMAINS   <- c("SCIE", "MATH", "READ", "CMPS")
+```
+
+# Libraries and data
+
+```{r libs}
+library(haven)
+library(dplyr)
+library(tidyr)
+
+pisa <- read_sav("CY09_MS_STU_PUF.sav")
+
+cat("Students  =", nrow(pisa), "\n")
+cat("Variables =", ncol(pisa), "\n")
+```
+
+# Weighted helpers
+
+Two tiny building blocks do all the survey arithmetic. `wmean` is a weighted
+mean. `wslope` is the weighted slope of a simple regression of `y` on `x`,
+written in closed form so we never have to call `lm` inside the replicate loop.
+It returns exactly the same number a weighted `lm(y ~ x)` would.
+
+```{r helpers}
+wmean <- function(y, w) {
+  ok <- is.finite(y) & is.finite(w) & w > 0
+  sum(y[ok] * w[ok]) / sum(w[ok])
+}
+
+wslope <- function(x, y, w) {
+  ok <- is.finite(x) & is.finite(y) & is.finite(w) & w > 0
+  x <- x[ok]; y <- y[ok]; w <- w[ok]
+  xb <- sum(w * x) / sum(w)
+  yb <- sum(w * y) / sum(w)
+  sum(w * (x - xb) * (y - yb)) / sum(w * (x - xb)^2)
+}
+```
+
+# Country means
+
+One function returns the PISA mean of a domain for one country, with the
+correct standard error. It loops over the 10 plausible values, gets 80
+replicate estimates for each, forms the Fay sampling variance (`/20`), and
+combines everything with Rubin's rules (`V = U + (1 + 1/10) B`).
+
+```{r mean-fun}
+pisa_mean <- function(data, country, domain) {
+  pv <- paste0("PV", 1:10, domain)
+  rw <- paste0("W_FSTURWT", 1:80)
+  d  <- data[data$CNT == country, ]
+  w0 <- d$W_FSTUWT
+
+  est <- numeric(10)   # one estimate per plausible value
+  U   <- numeric(10)   # one sampling variance per plausible value
+
+  for (m in 1:10) {
+    y        <- d[[pv[m]]]
+    theta    <- wmean(y, w0)
+    est[m]   <- theta
+    rep_est  <- vapply(rw, function(r) wmean(y, d[[r]]), numeric(1))
+    U[m]     <- sum((rep_est - theta)^2) / 20
+  }
+
+  estimate <- mean(est)
+  se       <- sqrt(mean(U) + (1 + 1 / 10) * var(est))
+
+  data.frame(
+    country  = country,
+    domain   = domain,
+    estimate = estimate,
+    se       = se,
+    lower_95 = estimate - 1.96 * se,
+    upper_95 = estimate + 1.96 * se,
+    students = nrow(d),
+    stringsAsFactors = FALSE
+  )
+}
+
+BGR_means <- bind_rows(lapply(DOMAINS, function(dd) pisa_mean(pisa, "BGR", dd)))
+BGR_means
+```
+
+# Gradients: one function for ESCS and AI
+
+The ESCS gradient and the AI gradient are the same object, the weighted slope
+of the PISA score on a predictor, so one function covers both. `xvar` is the
+predictor column. `valid` optionally restricts the predictor to a set of codes,
+which is how the AI item is cleaned to the 1 to 5 range.
+
+```{r gradient-fun}
+pisa_gradient <- function(data, country, domain, xvar, valid = NULL) {
+  pv <- paste0("PV", 1:10, domain)
+  rw <- paste0("W_FSTURWT", 1:80)
+  d  <- data[data$CNT == country, ]
+
+  x <- as.numeric(d[[xvar]])
+  if (!is.null(valid)) x[!x %in% valid] <- NA   # drop missing/invalid codes
+  w0 <- d$W_FSTUWT
+
+  b <- numeric(10)   # slope per plausible value
+  U <- numeric(10)   # sampling variance per plausible value
+
+  for (m in 1:10) {
+    y        <- d[[pv[m]]]
+    beta     <- wslope(x, y, w0)
+    b[m]     <- beta
+    rep_beta <- vapply(rw, function(r) wslope(x, y, d[[r]]), numeric(1))
+    U[m]     <- sum((rep_beta - beta)^2) / 20
+  }
+
+  estimate <- mean(b)
+  se       <- sqrt(mean(U) + (1 + 1 / 10) * var(b))
+
+  data.frame(
+    country  = country,
+    domain   = domain,
+    predictor = xvar,
+    gradient = estimate,
+    se       = se,
+    lower_95 = estimate - 1.96 * se,
+    upper_95 = estimate + 1.96 * se,
+    stringsAsFactors = FALSE
+  )
+}
+```
+
+## ESCS gradient for Bulgaria
+
+`ESCS` is continuous, so we pass no `valid` argument.
+
+```{r bgr-escs}
+BGR_escs <- bind_rows(lapply(DOMAINS, function(dd)
+  pisa_gradient(pisa, "BGR", dd, "ESCS")))
+BGR_escs
+```
+
+## AI gradient for Bulgaria
+
+The AI item is passed with `valid = 1:5`, which is the only change. A negative
+gradient means students who use AI more often score lower.
+
+```{r bgr-ai}
+BGR_ai_grad <- bind_rows(lapply(DOMAINS, function(dd)
+  pisa_gradient(pisa, "BGR", dd, AI_ITEM, valid = 1:5)))
+BGR_ai_grad
+```
+
+# AI use distribution and score by frequency (Bulgaria and Germany)
+
+## Weighted distribution of the AI item
+
+```{r ai-distribution}
+ai_distribution <- function(data, country, variable) {
+  data %>%
+    filter(CNT == country) %>%
+    mutate(response = as.numeric(.data[[variable]])) %>%
+    filter(response %in% 1:5) %>%
+    group_by(response) %>%
+    summarise(n = n(), weighted_n = sum(W_FSTUWT), .groups = "drop") %>%
+    mutate(percent = 100 * weighted_n / sum(weighted_n),
+           label = factor(response, levels = 1:5,
+                          labels = c("Never", "Yearly", "Monthly",
+                                     "Weekly", "Daily")))
+}
+
+ai_distribution(pisa, "BGR", AI_ITEM)
+```
+
+## Score by AI frequency
+
+`ai_by_frequency` returns the mean score in each of the five AI-use groups,
+for one country and one domain, with correct PV + replicate standard errors.
+
+```{r ai-group-fun}
+ai_by_frequency <- function(data, country, domain, ai_variable) {
+  pv <- paste0("PV", 1:10, domain)
+  rw <- paste0("W_FSTURWT", 1:80)
+
+  d <- data[data$CNT == country, ]
+  g <- as.numeric(d[[ai_variable]])
+  g[!g %in% 1:5] <- NA
+
+  out <- lapply(1:5, function(grp) {
+    dg <- d[!is.na(g) & g == grp, ]
+    est <- numeric(10); U <- numeric(10)
+    for (m in 1:10) {
+      y      <- dg[[pv[m]]]
+      w0     <- dg$W_FSTUWT
+      theta  <- wmean(y, w0)
+      est[m] <- theta
+      rep_e  <- vapply(rw, function(r) wmean(y, dg[[r]]), numeric(1))
+      U[m]   <- sum((rep_e - theta)^2) / 20
+    }
+    estimate <- mean(est)
+    se       <- sqrt(mean(U) + (1 + 1 / 10) * var(est))
+    data.frame(country = country, domain = domain, AI_frequency = grp,
+               estimate = estimate, se = se,
+               lower_95 = estimate - 1.96 * se,
+               upper_95 = estimate + 1.96 * se, n = nrow(dg))
+  })
+  bind_rows(out)
+}
+```
+
+`plot_ai_country` draws the four domain lines with confidence bars for one
+country. Bulgaria and Germany just call the same function.
+
+```{r ai-plot-fun}
+plot_ai_country <- function(data, country, ai_variable, domains = DOMAINS) {
+  res <- bind_rows(lapply(domains, function(dd)
+    ai_by_frequency(data, country, dd, ai_variable)))
+
+  labs <- c(SCIE = "Science", MATH = "Mathematics",
+            READ = "Reading", CMPS = "Computational problem solving")
+
+  par(mar = c(6, 5, 3, 2))
+  plot(NA, xlim = c(1, 5),
+       ylim = c(min(res$lower_95) - 5, max(res$upper_95) + 5),
+       xaxt = "n", xlab = "", ylab = "PISA score",
+       main = paste0("AI use to help learning and PISA performance\n",
+                     country, ", PISA 2025"))
+  axis(1, at = 1:5,
+       labels = c("Never", "Yearly", "Monthly", "Weekly", "Daily"))
+  abline(h = pretty(range(res$lower_95, res$upper_95)), lty = 3)
+
+  for (i in seq_along(domains)) {
+    d <- res[res$domain == domains[i], ]
+    d <- d[order(d$AI_frequency), ]
+    x <- d$AI_frequency
+    arrows(x, d$lower_95, x, d$upper_95,
+           angle = 90, code = 3, length = 0.05)
+    lines(x, d$estimate, type = "b", pch = i, lty = i, lwd = 2)
+  }
+  legend("topleft", legend = labs[domains],
+         pch = seq_along(domains), lty = seq_along(domains),
+         lwd = 2, bty = "n")
+  mtext("Frequency of using AI chatbots to help with learning",
+        side = 1, line = 4)
+
+  invisible(res)
+}
+```
+
+```{r ai-plots, fig.width=7, fig.height=5}
+plot_ai_country(pisa, "BGR", AI_ITEM)
+plot_ai_country(pisa, "DEU", AI_ITEM)
+```
+
+# AI gradient across multiple countries
+
+Now the core extension. We compute the AI gradient for every country in
+`COUNTRIES` and every domain in `DOMAINS`. This is a double loop over the
+gradient function, so it inherits the correct PV + replicate standard errors.
+
+This chunk fits `length(COUNTRIES) * length(DOMAINS)` gradients. With the
+closed-form `wslope` it runs in well under a minute for two dozen countries.
+
+```{r ai-gradient-multi}
+ai_grad <- bind_rows(lapply(COUNTRIES, function(cc)
+  bind_rows(lapply(DOMAINS, function(dd)
+    pisa_gradient(pisa, cc, dd, AI_ITEM, valid = 1:5)))))
+
+ai_grad %>% arrange(domain, gradient)
+```
+
+A quick look at the mathematics gradient, sorted, shows the pattern across
+countries.
+
+```{r ai-gradient-plot, fig.width=7, fig.height=6}
+m <- ai_grad %>% filter(domain == "MATH") %>% arrange(gradient)
+
+par(mar = c(4, 6, 3, 2))
+plot(m$gradient, seq_len(nrow(m)), yaxt = "n", pch = 16,
+     xlim = range(m$lower_95, m$upper_95),
+     xlab = "AI gradient (score points per AI-use step)", ylab = "",
+     main = "AI gradient in mathematics, PISA 2025")
+axis(2, at = seq_len(nrow(m)), labels = m$country, las = 2)
+arrows(m$lower_95, seq_len(nrow(m)), m$upper_95, seq_len(nrow(m)),
+       angle = 90, code = 3, length = 0.03)
+abline(v = 0, lty = 2)
+```
+
+# Macroeconomic covariates
+
+We pull country-level covariates from the World Bank with the `WDI` package, so
+nothing is hand-entered. The indicators below are GDP per capita (PPP, constant
+2021 international dollars), government expenditure on education as a share of
+GDP, and the share of individuals using the internet. Add or swap indicator
+codes as you like.
+
+If the machine running this has no internet access, skip this chunk and fill
+`macro` from your own source instead. The template at the bottom of this
+section shows the columns it needs.
+
+```{r wdi}
+library(WDI)
+
+indicators <- c(
+  gdp_pc    = "NY.GDP.PCAP.PP.KD",   # GDP per capita, PPP, constant 2021 intl $
+  edu_spend = "SE.XPD.TOTL.GD.ZS",   # govt expenditure on education, % of GDP
+  internet  = "IT.NET.USER.ZS"       # individuals using the internet, % of pop
+)
+
+macro_raw <- WDI(country = "all", indicator = indicators,
+                 start = 2018, end = 2023, extra = TRUE)
+
+# Keep the most recent non-missing year per country for each indicator
+macro <- macro_raw %>%
+  filter(iso3c %in% COUNTRIES) %>%
+  group_by(iso3c) %>%
+  arrange(year) %>%
+  summarise(
+    gdp_pc    = last(na.omit(gdp_pc)),
+    edu_spend = last(na.omit(edu_spend)),
+    internet  = last(na.omit(internet)),
+    .groups = "drop"
+  ) %>%
+  rename(country = iso3c)
+
+macro
+```
+
+```{r macro-template, eval=FALSE}
+# Manual fallback if WDI is unavailable. Fill in your own figures.
+macro <- data.frame(
+  country   = COUNTRIES,
+  gdp_pc    = NA_real_,
+  edu_spend = NA_real_,
+  internet  = NA_real_
+)
+```
+
+# Merge the country vector with the covariates
+
+```{r merge}
+panel <- ai_grad %>%
+  left_join(macro, by = "country") %>%
+  mutate(
+    gdp_k  = gdp_pc / 1000,      # GDP per capita in thousands, for readable coefficients
+    domain = factor(domain, levels = DOMAINS)
+  )
+
+# Drop rows with missing covariates so every model uses the same sample
+panel_cc <- panel %>% filter(!is.na(gdp_k), !is.na(edu_spend), !is.na(internet))
+
+head(panel_cc)
+```
+
+# Random-effects regression
+
+The panel has one AI gradient per country and domain. The covariates vary by
+country only, so we let each country carry its own random intercept and treat
+the four domains as fixed effects. This is a random-effects (mixed) model, the
+country being the grouping factor.
+
+## Random intercept by country (lme4)
+
+```{r lmer}
+library(lme4)
+library(lmerTest)   # adds p-values to the fixed effects
+
+m_re <- lmer(gradient ~ gdp_k + edu_spend + internet + domain + (1 | country),
+             data = panel_cc)
+summary(m_re)
+```
+
+## Variance-weighted alternative (metafor)
+
+Each gradient comes with its own standard error, so the statistically cleaner
+version is a random-effects meta-regression that weights every observation by
+its precision and nests domains within countries. This is the same idea, done
+with the sampling variances explicitly.
+
+```{r metafor}
+library(metafor)
+
+m_meta <- rma.mv(
+  yi     = gradient,
+  V      = se^2,
+  mods   = ~ gdp_k + edu_spend + internet + domain,
+  random = ~ 1 | country/domain,
+  data   = panel_cc
+)
+m_meta
+```
+
+
+
+```{r}
+# ESCS-adjusted AI gradient: coefficient on AI use holding ESCS fixed
+pisa_gradient_adj <- function(data, country, domain, xvar, valid = 1:5) {
+  pv <- paste0("PV", 1:10, domain)
+  rw <- paste0("W_FSTURWT", 1:80)
+  d  <- data[data$CNT == country, ]
+
+  x <- as.numeric(d[[xvar]])
+  x[!x %in% valid] <- NA
+  d$AIuse <- x
+
+  b <- numeric(10)
+  U <- numeric(10)
+
+  for (m in 1:10) {
+    d$y <- d[[pv[m]]]
+    ok  <- is.finite(d$y) & is.finite(d$AIuse) &
+           is.finite(d$ESCS) & is.finite(d$W_FSTUWT)
+    dd  <- d[ok, ]
+
+    beta <- coef(lm(y ~ AIuse + ESCS, data = dd, weights = dd$W_FSTUWT))[["AIuse"]]
+    b[m] <- beta
+
+    rep_beta <- vapply(rw, function(r)
+      coef(lm(y ~ AIuse + ESCS, data = dd, weights = dd[[r]]))[["AIuse"]],
+      numeric(1))
+    U[m] <- sum((rep_beta - beta)^2) / 20
+  }
+
+  estimate <- mean(b)
+  se       <- sqrt(mean(U) + (1 + 1 / 10) * var(b))
+
+  data.frame(country = country, domain = domain,
+             gradient_adj = estimate, se_adj = se,
+             stringsAsFactors = FALSE)
+}
+
+# run across countries and domains, compare with the unadjusted gradient
+ai_grad_adj <- bind_rows(lapply(COUNTRIES, function(cc)
+  bind_rows(lapply(DOMAINS, function(dd)
+    pisa_gradient_adj(pisa, cc, dd, AI_ITEM)))))
+
+ai_compare <- ai_grad %>%
+  select(country, domain, gradient, se) %>%
+  left_join(ai_grad_adj, by = c("country", "domain")) %>%
+  mutate(shrinkage = gradient - gradient_adj)
+
+ai_compare %>% filter(domain == "MATH") %>% arrange(gradient_adj)
+```
+
+
+
+# Methods references
+
+Bates, D., Mächler, M., Bolker, B., & Walker, S. (2015). Fitting linear
+mixed-effects models using lme4. *Journal of Statistical Software, 67*(1),
+1-48. https://doi.org/10.18637/jss.v067.i01
+
+Rubin, D. B. (1987). *Multiple imputation for nonresponse in surveys*. Wiley.
+https://doi.org/10.1002/9780470316696
+
+Viechtbauer, W. (2010). Conducting meta-analyses in R with the metafor package.
+*Journal of Statistical Software, 36*(3), 1-48.
+https://doi.org/10.18637/jss.v036.i03

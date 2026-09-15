@@ -25,23 +25,6 @@ knitr::opts_chunk$set(
 
 # What this document does
 
-This notebook reproduces the Bulgaria analysis from the original script in a
-compact form and then extends it in three steps.
-
-1. It builds one small gradient function that works for any predictor, so the
-   ESCS gradient and the AI gradient share the same code.
-2. It computes the AI gradient (the slope of PISA score on how often a student
-   uses AI chatbots to help learning) for a vector of countries and all four
-   domains.
-3. It merges that country vector with macroeconomic covariates from the World
-   Bank and fits a random-effects model of the AI gradient on those covariates.
-
-All estimates use the 10 plausible values and the 80 Fay (0.5) replicate
-weights, combined with Rubin's rules, exactly as in the original script.
-
-The AI item used throughout is `ST438Q04DA` (frequency of using AI chatbots to
-help with learning), coded 1 = never to 5 = daily. Change `AI_ITEM` in one
-place below to use a different item.
 
 ```{r config}
 AI_ITEM   <- "ST438Q04DA"
@@ -71,10 +54,7 @@ cat("Variables =", ncol(pisa), "\n")
 
 # Weighted helpers
 
-Two tiny building blocks do all the survey arithmetic. `wmean` is a weighted
-mean. `wslope` is the weighted slope of a simple regression of `y` on `x`,
-written in closed form so we never have to call `lm` inside the replicate loop.
-It returns exactly the same number a weighted `lm(y ~ x)` would.
+
 
 ```{r helpers}
 wmean <- function(y, w) {
@@ -340,12 +320,9 @@ abline(v = 0, lty = 2)
 We pull country-level covariates from the World Bank with the `WDI` package, so
 nothing is hand-entered. The indicators below are GDP per capita (PPP, constant
 2021 international dollars), government expenditure on education as a share of
-GDP, and the share of individuals using the internet. Add or swap indicator
-codes as you like.
+GDP, and the share of individuals using the internet. 
 
-If the machine running this has no internet access, skip this chunk and fill
-`macro` from your own source instead. The template at the bottom of this
-section shows the columns it needs.
+
 
 ```{r wdi}
 library(WDI)
